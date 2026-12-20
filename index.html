@@ -178,6 +178,8 @@ td.r, th.r{text-align:right}
       <input type="number" id="rVal" step="0.001" placeholder="계량값" aria-label="계량값 (m³)" style="width:8em">
       <span class="small muted">m³</span>
       <button class="primary" id="rAdd">기록</button>
+      <label class="small"><input type="checkbox" id="rReset"> 계량기 교체 (새 계량기 첫 값)</label>
+      <span id="rResetBox" hidden><input type="number" id="rOld" step="0.001" placeholder="교체 전 마지막 값 (모르면 비움)" aria-label="교체 전 계량기의 마지막 값" style="width:14em"></span>
       <span class="status" id="rStatus"></span>
     </div>
   </div>
@@ -238,6 +240,7 @@ td.r, th.r{text-align:right}
             <li><b>자동 보정:</b> 설정을 바꾼 날 이후의 기록은 학습에 쓰지 않고, 예측과 실제의 차이를 재서 남은 기간 예측에 반영합니다. 기록이 적을 때는 조금만, 쌓일수록 크게 반영됩니다.</li>
             <li><b>실내온도 기준:</b> 실내온도를 정해 두고 필요할 때만 가동합니다. 실내를 1°C 올리면 난방이 필요한 외기온도 기준(τ)도 1°C 올라간다고 봅니다.</li>
             <li><b>난방수온도 기준:</b> 난방수를 계속 돌리므로 실내온도는 입력값이 아니라 결과입니다. 바닥이 내는 열 = r·β·(평균 수온 − 실내), 집이 잃는 열 = β·(실내 − δ − 외기)가 같아지는 실내온도를 구하고, 사용량은 β·r/(1+r)·(평균 수온 − δ − 외기)로 계산합니다(평균 수온 = 난방수 − 5°C). 그래서 따뜻한 날에도 가스를 쓰고, 추운 날엔 실내가 내려갑니다. r의 초기값 0.8은 10/31 밤 40°C 실측에서 잡았고, 기록이 쌓이면 자동 보정됩니다.</li>
+            <li><b>계량기 교체:</b> 새 계량기의 첫 값을 ‘계량기 교체’로 기록하면 그 뒤 값을 이어 붙여 계산합니다. 교체 전 마지막 값을 모르면 직전 기록부터 교체 시점까지는 모델로 채웁니다.</li>
             <li><b>검침일:</b> 월별 금액을 매월 검침일부터 다음 검침일 전날까지로 나눠 계산합니다. 고지서와 같은 기간으로 비교하려면 검침일을 맞춰 주세요.</li>
             <li><b>난방수 온도:</b> 콘덴싱 보일러는 환수 온도가 낮을수록 배기 수증기가 응축돼 효율이 오릅니다. 난방수 50°C와 70°C 효율 사이를 직선으로 잇습니다.</li>
             <li><b>외기온도:</b> 기상청 날씨누리 과거관측(ASOS 일평균기온). GitHub Actions가 매일 새벽 자동으로 받아옵니다. 구는 가장 가까운 관측소에 연결하고, 아직 오지 않은 날은 작년 같은 날 기온으로 계산합니다.</li>
@@ -284,12 +287,32 @@ function eachDay(a, b, fn){
   }
 }
 
+/* 계량기 교체: reset 기록은 새 계량기의 첫 값. 교체 전 마지막 값(oldFinal)을 알면 이어 붙이고,
+   모르면 직전 기록 ~ 교체 시점은 사용량을 모르는 구간(gap)으로 두고 모델로 채운다.
+   반환값의 v는 교체를 건너 이어지는 누적값이다. */
+function normalizeReadings(readings){
+  const src = readings.map(r => ({...r, x: atToDay(r.at)})).filter(r => isFinite(r.x) && isFinite(r.v)).sort((a, b) => a.x - b.x);
+  let off = 0, prevV = null; const out = [];
+  for (const r of src){
+    let V, gap = false;
+    if (r.reset && prevV != null){
+      if (isFinite(r.oldFinal) && r.oldFinal + off >= prevV){ V = r.oldFinal + off; }
+      else { V = prevV; gap = true; }
+      off = V - r.v;
+    } else V = r.v + off;
+    out.push({x: r.x, v: V, at: r.at, raw: r.v, reset: !!r.reset, gap});
+    prevV = V;
+  }
+  return out;
+}
+
 /* PRISM 난방전용 change-point 회귀: 하루사용량 = α + β·HDD(τ) */
 function fitPRISM(rs, T, cutoff){
   const pts = rs.filter(r => r.x <= cutoff);
   const iv = [];
   let i = 0;
   for (let j = 1; j < pts.length; j++){
+    if (pts[j].gap){ i = j; continue; }
     if (pts[j].x - pts[i].x >= 7){ iv.push({a: pts[i].x, b: pts[j].x, U: pts[j].v - pts[i].v}); i = j; }
   }
   const ok = iv.filter(p => p.U >= 0);
@@ -315,7 +338,7 @@ function allocate(rs, weight){
   const use = new Map(), cov = new Map();
   for (let k = 1; k < rs.length; k++){
     const a = rs[k - 1].x, b = rs[k].x, U = rs[k].v - rs[k - 1].v;
-    if (b <= a || U < 0) continue;
+    if (b <= a || U < 0 || rs[k].gap) continue;
     let W = 0; eachDay(a, b, (d, ov) => W += ov * weight(d));
     eachDay(a, b, (d, ov) => {
       const w = W > 0 ? ov * weight(d) / W : ov / (b - a);
@@ -327,7 +350,7 @@ function allocate(rs, weight){
 }
 
 function compute(readings, T, s, rate){
-  const rs = readings.map(r => ({x: atToDay(r.at), v: r.v, at: r.at})).filter(r => isFinite(r.x) && isFinite(r.v)).sort((a, b) => a.x - b.x);
+  const rs = normalizeReadings(readings);
   const cutoff = atToDay(s.changedAt + "T00:00");
   const fit = fitPRISM(rs, T, cutoff);
   if (!fit) return {fit: null, rs};
@@ -347,8 +370,12 @@ function compute(readings, T, s, rate){
   const after = rs.filter(r => r.x >= cutoff);
   let k = 1, kRaw = null, heatPred = 0;
   if (after.length >= 2){
-    const a = after[0].x, b = after[after.length - 1].x, U = after[after.length - 1].v - after[0].v;
-    let base = 0; eachDay(a, b, (d, ov) => { heatPred += ov * heatNew(d); base += ov * fit.alpha; });
+    let U = 0, base = 0;
+    for (let j = 1; j < after.length; j++){
+      if (after[j].gap) continue;   // 교체로 사용량을 모르는 구간은 보정에서 뺌
+      U += after[j].v - after[j - 1].v;
+      eachDay(after[j - 1].x, after[j].x, (d, ov) => { heatPred += ov * heatNew(d); base += ov * fit.alpha; });
+    }
     if (heatPred >= 15){
       kRaw = Math.max(0, U - base) / heatPred;
       const w = heatPred / (heatPred + 60);
@@ -375,7 +402,7 @@ function compute(readings, T, s, rate){
     for (let d1 = bT[mi]; d1 < bT[mi + 1]; d1++){
       const c1 = Math.min(1, cov.get(d1) || 0);
       recorded[mi].m3 += (use.get(d1) || 0);
-      if (d1 + 1 > lastX) fcst[mi].m3 += (1 - c1) * nw(d1);
+      fcst[mi].m3 += Math.max(0, 1 - c1) * nw(d1);
       tout[mi] += tempAt(T, d1) / (bT[mi + 1] - bT[mi]);
     }
   }
@@ -498,16 +525,19 @@ document.addEventListener("change", e => {
 
 /* ---------- 계량기 기록 ---------- */
 function initRecInputs(){ const n = nowLocal(); $("rDate").value = n.date; $("rTime").value = n.time; }
+$("rReset").addEventListener("change", () => { $("rResetBox").hidden = !$("rReset").checked; });
 $("rAdd").addEventListener("click", async () => {
   const d = $("rDate").value, t = $("rTime").value || "09:00", v = parseFloat($("rVal").value);
   if(!d || !isFinite(v)){ setStatus("rStatus", "날짜와 계량값을 넣어 주세요.", true); return; }
-  const at = `${d}T${t}`;
+  const at = `${d}T${t}`, reset = $("rReset").checked, oldFinal = parseFloat($("rOld").value);
   const prev = [...READINGS].filter(r => r.at < at).sort((a,b) => a.at < b.at ? 1 : -1)[0];
-  if(prev && v < prev.v){ setStatus("rStatus", `직전 기록(${fmtAt(prev.at)} ${prev.v})보다 작습니다. 숫자를 확인해 주세요.`, true); return; }
-  READINGS = READINGS.filter(r => r.at !== at).concat({at, v});
-  $("rVal").value = ""; initRecInputs();
+  if(!reset && prev && v < prev.v){ setStatus("rStatus", `직전 기록(${fmtAt(prev.at)} ${prev.v})보다 작습니다. 계량기를 바꿨다면 ‘계량기 교체’를 체크해 주세요.`, true); return; }
+  if(reset && isFinite(oldFinal) && prev && !prev.reset && oldFinal < prev.v){ setStatus("rStatus", `교체 전 마지막 값이 직전 기록(${prev.v})보다 작습니다. 확인해 주세요.`, true); return; }
+  const rec = reset ? (isFinite(oldFinal) ? {at, v, reset: true, oldFinal} : {at, v, reset: true}) : {at, v};
+  READINGS = READINGS.filter(r => r.at !== at).concat(rec);
+  $("rVal").value = ""; $("rOld").value = ""; $("rReset").checked = false; $("rResetBox").hidden = true; initRecInputs();
   refresh();
-  try { await saveReading({at, v}); refresh(); setStatus("rStatus", `${fmtAt(at)} ${v} m³ 기록했습니다.`); }
+  try { await saveReading(rec); refresh(); setStatus("rStatus", `${fmtAt(at)} ${v} m³ ${reset ? "계량기 교체로 " : ""}기록했습니다.`); }
   catch(e){
     const m = String(e && e.message);
     setStatus("rStatus", m === "no-token" ? "이 기기에만 임시 저장했습니다. ‘검침 기록’ 탭에서 저장 권한을 설정하면 GitHub에 올라갑니다."
@@ -521,11 +551,12 @@ function renderLog(res){
   const rs = [...READINGS].sort((a,b) => a.at < b.at ? -1 : 1);
   if(!rs.length){ $("logTable").innerHTML = `<tbody><tr><td class="empty">아직 기록이 없습니다. 위 ‘계량기 기록’ 칸에 계량기 숫자를 넣어 주세요.</td></tr></tbody>`; return; }
   let html = `<thead><tr><th>일시</th><th class="r">계량값 (m³)</th><th class="r">직전 대비</th><th class="r">하루 평균</th><th></th></tr></thead><tbody>`;
-  const rows = [];
-  for(let i = 0; i < rs.length; i++){
-    const r = rs[i], p = rs[i-1];
-    const used = p ? r.v - p.v : null, days = p ? atToDay(r.at) - atToDay(p.at) : null;
-    rows.push(`<tr><td class="num">${r.at.replace("T"," ")}</td><td class="r num">${r.v}</td><td class="r num">${used!=null?used.toFixed(2):"–"}</td><td class="r num">${used!=null&&days>0?(used/days).toFixed(2):"–"}</td><td class="r"><button class="x" data-del="${r.at}" aria-label="${r.at} 기록 삭제">삭제</button></td></tr>`);
+  const rows = [], nz = normalizeReadings(rs);
+  for(let i = 0; i < nz.length; i++){
+    const r = nz[i], p = nz[i-1];
+    const used = p && !r.gap ? r.v - p.v : null, days = p ? r.x - p.x : null;
+    const tag = r.reset ? ` <span class="small muted">교체${r.gap ? " · 직전 구간 모름" : ""}</span>` : "";
+    rows.push(`<tr><td class="num">${r.at.replace("T"," ")}${tag}</td><td class="r num">${r.raw}</td><td class="r num">${used!=null?used.toFixed(2):"–"}</td><td class="r num">${used!=null&&days>0?(used/days).toFixed(2):"–"}</td><td class="r"><button class="x" data-del="${r.at}" aria-label="${r.at} 기록 삭제">삭제</button></td></tr>`);
   }
   $("logTable").innerHTML = html + rows.reverse().join("") + "</tbody>";
 }
@@ -572,7 +603,7 @@ async function loadJSON(path){
 const sortR = a => a.sort((x, y) => x.at < y.at ? -1 : 1);
 async function saveReading(r){
   if(!GH || !getToken()){ lsSave(); throw new Error("no-token"); }
-  READINGS = sortR(await ghPut("data/readings.json", arr => sortR(arr.filter(x => x.at !== r.at).concat({at:r.at, v:r.v})), `계량값 ${r.at.replace("T"," ")} ${r.v}`));
+  READINGS = sortR(await ghPut("data/readings.json", arr => sortR(arr.filter(x => x.at !== r.at).concat({...r})), `${r.reset ? "계량기 교체 " : "계량값 "}${r.at.replace("T"," ")} ${r.v}`));
 }
 async function deleteReading(at){
   if(!GH || !getToken()){ lsSave(); throw new Error("no-token"); }
