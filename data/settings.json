@@ -1,13 +1,13 @@
 {
  "sido": "부산",
  "gu": "연제구",
- "mode": "room",
+ "mode": "water",
  "tin": 20,
  "ts": 60,
  "lastTin": 22,
  "lastTs": 70,
  "billDay": 7,
- "changedAt": "2026-11-15",
+ "changedAt": "2026-12-20",
  "boiler": {
   "model": "린나이 RC600-18KF",
   "output": 18000,
